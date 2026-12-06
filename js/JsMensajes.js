@@ -433,3 +433,81 @@ function ejecutarConFeedback({
     (document.head || document.documentElement).appendChild(s);
   } catch (e) {}
 })();
+
+/* =========================================================
+   Aviso al portal: "el módulo ya cargó" (entrega 41)
+   Cuando un módulo se abre dentro del visor del portal ACCESO, el portal
+   esperaba el evento "load" del iframe para quitar "Abriendo...". Dentro de
+   Google Sites ese aviso a veces no se repintaba hasta mover el mouse.
+   Ahora el propio módulo avisa por mensaje a los marcos que lo contienen:
+     - CARGADO: la página ya está armada (se ve su pantalla "Cargando...").
+     - LISTO:   el módulo ocultó su pantalla de carga (#avxBoot).
+   Solo manda {avx:'AVX_MODULO', tipo}; no lleva datos ni el token.
+   Fuera de un iframe no hace nada.
+   ========================================================= */
+(function() {
+  try {
+    if (window.AVX_AVISO_PORTAL) return;
+    window.AVX_AVISO_PORTAL = true;
+
+    var enMarco;
+    try { enMarco = window.top !== window.self; } catch (e) { enMarco = true; }
+    if (!enMarco) return;
+
+    var enviados = {};
+
+    function avisar(tipo) {
+      if (enviados[tipo]) return;
+      enviados[tipo] = true;
+
+      var mensaje = { avx: 'AVX_MODULO', tipo: tipo };
+      var w = window;
+      for (var i = 0; i < 8; i++) {
+        var padre;
+        try { padre = w.parent; } catch (e) { return; }
+        if (!padre || padre === w) return;
+        try { padre.postMessage(mensaje, '*'); } catch (e) {}
+        w = padre;
+      }
+    }
+
+    function bootOculto(boot) {
+      if (!boot || !boot.isConnected) return true;
+      if (boot.classList.contains('d-none')) return true;
+      try {
+        var estilo = window.getComputedStyle(boot);
+        return estilo.display === 'none' || estilo.visibility === 'hidden';
+      } catch (e) {
+        return false;
+      }
+    }
+
+    var observador = null;
+
+    function revisar() {
+      if (enviados.LISTO) return;
+      if (!bootOculto(document.getElementById('avxBoot'))) return;
+      if (observador) { observador.disconnect(); observador = null; }
+      avisar('LISTO');
+    }
+
+    function iniciar() {
+      avisar('CARGADO');
+
+      var boot = document.getElementById('avxBoot');
+      if (boot && window.MutationObserver) {
+        observador = new MutationObserver(revisar);
+        observador.observe(boot, { attributes: true, attributeFilter: ['class', 'style'] });
+        if (boot.parentNode) observador.observe(boot.parentNode, { childList: true });
+      }
+      revisar();
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', iniciar);
+    } else {
+      iniciar();
+    }
+    window.addEventListener('load', revisar);
+  } catch (e) {}
+})();
