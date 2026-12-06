@@ -410,3 +410,26 @@ function ejecutarConFeedback({
 
   accion(success, failure);
 }
+
+/* =========================================================
+   Carga rápida de imágenes (entrega 40)
+   Trae cargaRapidaImagenes.js de la misma carpeta de GitHub: así todos los
+   módulos que ya usan JsMensajes.js reciben el "pegar con Ctrl+V" sin
+   cambiar nada en Apps Script. (El Piloto no carga JsMensajes.js.)
+   ========================================================= */
+(function() {
+  try {
+    if (window.AVX_CARGA_RAPIDA || document.getElementById('avxCargaRapidaJs')) return;
+
+    var actual = document.currentScript;
+    var base = actual && actual.src
+      ? actual.src.replace(/[?#].*$/, '').replace(/[^\/]*$/, '')
+      : 'https://rafaskymanuel.github.io/ProyectoGs2.0/js/';
+
+    var s = document.createElement('script');
+    s.id = 'avxCargaRapidaJs';
+    s.src = base + 'cargaRapidaImagenes.js';
+    s.async = true;
+    (document.head || document.documentElement).appendChild(s);
+  } catch (e) {}
+})();
