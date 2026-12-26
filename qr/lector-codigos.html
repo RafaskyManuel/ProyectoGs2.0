@@ -13,14 +13,16 @@
     No recibe ni envía sesiones, contraseñas ni otros datos.
     Es independiente de scanner.html, el lector QR de AVEXPRESS.
   -->
-  <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/iife/reader/index.js"></script>
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; background: #0f172a; color: #fff; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
     main { max-width: 640px; margin: 0 auto; padding: 14px; }
     h1 { margin: 0; font-size: 1.1rem; }
     p { margin: 4px 0 12px; color: #cbd5e1; font-size: .9rem; }
-    #visor { min-height: 220px; border-radius: 12px; overflow: hidden; background: #000; }
+    #visor { position: relative; min-height: 220px; border-radius: 12px; overflow: hidden; background: #000; }
+    #visor video { display: block; width: 100%; max-height: 62vh; object-fit: contain; }
+    #visor::after { content: ""; position: absolute; left: 6%; right: 6%; top: 50%; height: 2px; background: #f9df03; opacity: .8; }
     #estado { margin: 12px 0; padding: 10px 12px; border-radius: 10px; background: #1e293b; overflow-wrap: anywhere; }
     #estado.ok { background: #166534; }
     #estado.error { background: #991b1b; }
@@ -33,11 +35,13 @@
 <body>
 <main>
   <h1>Lector de códigos</h1>
-  <p>Acerque el código de barras o QR hasta que llene el recuadro.</p>
-  <div id="visor"></div>
+  <p>Ponga el código frente a la cámara, sobre la línea amarilla. Si se ve borroso, aléjelo un poco.</p>
+  <div id="visor"><video id="video" playsinline muted></video></div>
   <div id="estado" role="status">Preparando cámara...</div>
   <div class="botones">
     <button type="button" id="btnReintentar" hidden>Reintentar</button>
+    <button type="button" id="btnLuz" hidden>Luz</button>
+    <button type="button" id="btnCambiar" hidden>Cambiar cámara</button>
     <button type="button" id="btnCerrar">Cerrar</button>
   </div>
 </main>
@@ -52,9 +56,18 @@
     NotReadableError: 'Otra aplicación o pestaña está usando la cámara. Ciérrela y presione Reintentar.'
   };
 
-  var lector = null;
+  var FORMATOS = ['EAN13', 'EAN8', 'UPCA', 'UPCE', 'Code128', 'Code39', 'ITF', 'Codabar', 'QRCode'];
+  var CDN = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/reader/';
+
+  var video = el('video');
+  var lienzo = document.createElement('canvas');
+  var pincel = lienzo.getContext('2d', { willReadFrequently: true });
+  var flujo = null;
+  var turno = 0;        // cambia al reiniciar la cámara y detiene la lectura anterior
+  var cuadro = 0;
   var anterior = '';
   var enviado = false;
+  var luz = false;
 
   function el(id) { return document.getElementById(id); }
 
@@ -63,38 +76,138 @@
     el('estado').className = clase || '';
   }
 
-  function iniciar() {
-    el('btnReintentar').hidden = true;
-    estado('Preparando cámara...');
-
-    if (!window.Html5Qrcode) { fallo('No se pudo cargar el lector. Revise su internet y presione Reintentar.'); return; }
-
-    if (!lector) {
-      var F = Html5QrcodeSupportedFormats;
-      lector = new Html5Qrcode('visor', {
-        formatsToSupport: [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128, F.CODE_39, F.ITF, F.CODABAR, F.QR_CODE],
-        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
-        verbose: false
-      });
-    }
-
-    lector.start({ facingMode: 'environment' }, {
-      fps: 10,
-      // Recuadro ancho: las barras delgadas necesitan la mayor resolución posible.
-      qrbox: function(ancho, alto) { return { width: Math.floor(ancho * 0.94), height: Math.floor(alto * 0.6) }; },
-      videoConstraints: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
-    }, alLeer).then(function() {
-      if (!enviado) estado('Cámara lista.');
-    }, function(e) {
-      console.error(e);
-      var nombre = Object.keys(ERRORES).filter(function(n) { return e && (e.name === n || String(e).indexOf(n) > -1); })[0];
-      fallo(ERRORES[nombre] || 'No se pudo abrir la cámara. Presione Reintentar.');
-    });
-  }
-
   function fallo(texto) {
     estado(texto, 'error');
     el('btnReintentar').hidden = false;
+  }
+
+  /* ===== Cámara ===== */
+
+  function apagar() {
+    turno++;
+    if (flujo) flujo.getTracks().forEach(function(t) { t.stop(); });
+    flujo = null;
+  }
+
+  function iniciar(idCamara) {
+    apagar();
+    var miTurno = turno;
+    luz = false;
+    el('btnReintentar').hidden = true;
+    el('btnLuz').hidden = true;
+    estado('Preparando cámara...');
+
+    if (!window.ZXingWASM) { fallo('No se pudo cargar el lector. Revise su internet y presione Reintentar.'); return; }
+    if (!navigator.mediaDevices) { fallo('Este navegador no permite usar la cámara.'); return; }
+
+    // Las barras delgadas necesitan mucha más resolución que un QR.
+    var opciones = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+    if (idCamara) opciones.deviceId = { exact: idCamara };
+    else opciones.facingMode = { ideal: 'environment' };
+
+    // La primera vez descarga el lector (menos de 1 MB); después queda guardado.
+    var motor = ZXingWASM.prepareZXingModule({
+      overrides: { locateFile: function(archivo) { return CDN + archivo; } },
+      fireImmediately: true
+    }).catch(function(e) { console.error(e); throw { name: 'SinMotor' }; });
+
+    var camara = navigator.mediaDevices.getUserMedia({ audio: false, video: opciones }).then(function(f) {
+      if (miTurno !== turno) { f.getTracks().forEach(function(t) { t.stop(); }); return; }
+      flujo = f;
+      video.srcObject = f;
+      ajustar(f.getVideoTracks()[0]);
+      return video.play();
+    });
+
+    Promise.all([camara, motor]).then(function() {
+      if (miTurno !== turno) return;
+      estado('Cámara lista (' + video.videoWidth + ' x ' + video.videoHeight + ').');
+      setTimeout(function() {
+        if (miTurno === turno && !enviado) {
+          estado('¿No lo lee? Aleje el código unos 20 cm, evite reflejos y manténgalo quieto. También puede escribir el número en el módulo.');
+        }
+      }, 10000);
+      leer(miTurno);
+    }).catch(function(e) {
+      if (miTurno !== turno) return;
+      apagar();
+      console.error(e);
+      if (e && e.name === 'SinMotor') fallo('No se pudo cargar el lector. Revise su internet y presione Reintentar.');
+      else fallo(ERRORES[e && e.name] || 'No se pudo abrir la cámara. Presione Reintentar.');
+    });
+  }
+
+  /** Enfoque continuo, luz y otras cámaras, solo si el equipo los tiene. */
+  function ajustar(pista) {
+    var puede = pista.getCapabilities ? pista.getCapabilities() : {};
+    if (puede.focusMode && puede.focusMode.indexOf('continuous') > -1) {
+      pista.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function() {});
+    }
+    el('btnLuz').hidden = !puede.torch;
+    navigator.mediaDevices.enumerateDevices().then(function(d) {
+      el('btnCambiar').hidden = d.filter(function(x) { return x.kind === 'videoinput'; }).length < 2;
+    }).catch(function() {});
+  }
+
+  /* ===== Lectura ===== */
+
+  /**
+   * Resalta los bordes de una imagen desenfocada: resta a cada punto el
+   * promedio de sus vecinos. Un QR se lee aunque esté borroso; las barras no.
+   */
+  function enfocar(imagen, radio) {
+    var ancho = imagen.width, alto = imagen.height, p = imagen.data, fila = ancho + 1;
+    var gris = new Uint8Array(ancho * alto);
+    var suma = new Uint32Array(fila * (alto + 1));   // sumas acumuladas: el promedio sale en 4 lecturas
+    var x, y, i, linea;
+
+    for (y = 0, i = 0; y < alto; y++) {
+      for (x = 0, linea = 0; x < ancho; x++, i++) {
+        gris[i] = (p[i * 4] * 77 + p[i * 4 + 1] * 150 + p[i * 4 + 2] * 29) >> 8;
+        linea += gris[i];
+        suma[(y + 1) * fila + x + 1] = suma[y * fila + x + 1] + linea;
+      }
+    }
+
+    function promedio(x, y, r) {
+      var x1 = Math.max(0, x - r), y1 = Math.max(0, y - r), x2 = Math.min(ancho, x + r + 1), y2 = Math.min(alto, y + r + 1);
+      return (suma[y2 * fila + x2] - suma[y1 * fila + x2] - suma[y2 * fila + x1] + suma[y1 * fila + x1]) / ((x2 - x1) * (y2 - y1));
+    }
+
+    for (y = 0, i = 0; y < alto; y++) {
+      for (x = 0; x < ancho; x++, i++) {
+        var suave = promedio(x, y, 1);
+        // El arreglo de la imagen limita solo el resultado entre 0 y 255.
+        p[i * 4] = p[i * 4 + 1] = p[i * 4 + 2] = suave + 6 * (suave - promedio(x, y, radio));
+      }
+    }
+    return imagen;
+  }
+
+  /** Revisa la imagen completa de la cámara, sin reducirla, una y otra vez. */
+  function leer(miTurno) {
+    if (miTurno !== turno || enviado) return;
+    var pausa = 60;
+
+    var lectura = Promise.resolve([]);
+    if (video.readyState >= 2 && video.videoWidth) {
+      lienzo.width = video.videoWidth;
+      lienzo.height = video.videoHeight;
+      pincel.drawImage(video, 0, 0);
+      var imagen = pincel.getImageData(0, 0, lienzo.width, lienzo.height);
+      // Se alterna la imagen original con dos grados de enfoque.
+      var radio = [0, 3, 0, 6][cuadro++ % 4];
+      lectura = ZXingWASM.readBarcodes(radio ? enfocar(imagen, radio) : imagen, {
+        formats: FORMATOS, tryHarder: true, tryRotate: true, tryInvert: false, maxNumberOfSymbols: 1
+      });
+    }
+
+    lectura.then(function(r) {
+      if (miTurno === turno && r.length) alLeer(r[0].text);
+    }).catch(function(e) {
+      console.error(e);
+      pausa = 500;
+    }).then(function() { setTimeout(function() { leer(miTurno); }, pausa); });
   }
 
   function alLeer(texto) {
@@ -133,7 +246,18 @@
 
   el('btnCerrar').addEventListener('click', function() { window.close(); });
   el('btnReintentar').addEventListener('click', function() {
-    if (window.Html5Qrcode) iniciar(); else location.reload();
+    if (window.ZXingWASM) iniciar(); else location.reload();
+  });
+  el('btnLuz').addEventListener('click', function() {
+    luz = !luz;
+    flujo.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: luz }] }).catch(function() {});
+  });
+  el('btnCambiar').addEventListener('click', function() {
+    var actual = flujo ? flujo.getVideoTracks()[0].getSettings().deviceId : '';
+    navigator.mediaDevices.enumerateDevices().then(function(d) {
+      var ids = d.filter(function(x) { return x.kind === 'videoinput'; }).map(function(x) { return x.deviceId; });
+      iniciar(ids[(ids.indexOf(actual) + 1) % ids.length]);
+    });
   });
   iniciar();
 })();
