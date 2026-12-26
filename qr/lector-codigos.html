@@ -35,7 +35,7 @@
 <body>
 <main>
   <h1>Lector de códigos</h1>
-  <p>Ponga el código frente a la cámara, sobre la línea amarilla. Si se ve borroso, aléjelo un poco.</p>
+  <p>Ponga el código completo y derecho sobre la línea amarilla y manténgalo quieto.</p>
   <div id="visor"><video id="video" playsinline muted></video></div>
   <div id="estado" role="status">Preparando cámara...</div>
   <div class="botones">
@@ -124,9 +124,10 @@
       estado('Cámara lista (' + video.videoWidth + ' x ' + video.videoHeight + ').');
       setTimeout(function() {
         if (miTurno === turno && !enviado) {
-          estado('¿No lo lee? Aleje el código unos 20 cm, evite reflejos y manténgalo quieto. También puede escribir el número en el módulo.');
+          estado('¿No lo lee? Mantenga el código quieto y derecho, que se vea completo y sin reflejos. También puede escribir el número en el módulo.');
         }
       }, 10000);
+      prepararBorroso();
       leer(miTurno);
     }).catch(function(e) {
       if (miTurno !== turno) return;
@@ -147,6 +148,270 @@
     navigator.mediaDevices.enumerateDevices().then(function(d) {
       el('btnCambiar').hidden = d.filter(function(x) { return x.kind === 'videoinput'; }).length < 2;
     }).catch(function() {});
+  }
+
+  /* =====================================================================
+     LECTURA DE BARRAS BORROSAS (EAN-13 y UPC-A, los códigos de fábrica)
+
+     Las cámaras web de foco fijo ven borroso de cerca: las barras delgadas se
+     vuelven una mancha gris y un lector normal ya no las distingue. Aquí se
+     hace al revés: se calcula cómo se vería cada número con ese desenfoque y
+     se elige el que mejor coincide con la imagen. Solo se acepta si la
+     segunda mejor opción queda lejos, para no inventar códigos.
+
+     Corre en segundo plano (Worker) para no trabar la cámara.
+     ===================================================================== */
+  function motorBorroso() {
+    var L = ['0001101', '0011001', '0010011', '0111101', '0100011', '0110001', '0101111', '0111011', '0110111', '0001011'];
+    var PARIDAD = ['LLLLLL', 'LLGLGG', 'LLGGLG', 'LLGGGL', 'LGLLGG', 'LGGLLG', 'LGGGLL', 'LGLGLG', 'LGLGGL', 'LGGLGL'];
+    var S = 4, ALC = 5;                       // muestras por módulo y alcance del desenfoque, en módulos
+    function bits(t) { return t.split('').map(Number); }
+    var R = L.map(function(t) { return bits(t).map(function(b) { return 1 - b; }); });
+    var IZQ = L.map(bits).concat(R.map(function(r) { return r.slice().reverse(); }));
+    var modelos = {};
+
+    /* Cómo se ve un módulo negro con este desenfoque: integral de una gaussiana. */
+    function erf(x) {
+      var t = 1 / (1 + 0.3275911 * Math.abs(x));
+      var y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+      return x < 0 ? -y : y;
+    }
+    function punto(d, sigma) { var k = sigma * Math.SQRT2; return (erf((d + 1) / k) - erf(d / k)) / 2; }
+
+    /* Aporte de un grupo de módulos sobre las muestras de n módulos que empiezan "desde" módulos después. */
+    function aporte(p, desde, n, sigma) {
+      var r = new Float64Array(n * S);
+      for (var i = 0; i < r.length; i++) {
+        var u = desde + (i + 0.5) / S, v = 0;
+        for (var m = 0; m < p.length; m++) if (p[m] && Math.abs(u - m - 0.5) < ALC) v += punto(u - m - 1, sigma);
+        r[i] = v;
+      }
+      return r;
+    }
+    function pp(a, b) { var s = 0; for (var i = 0; i < a.length; i++) s += a[i] * b[i]; return s; }
+    function tabla(A, B) { return A.map(function(a) { return B.map(function(b) { return pp(a, b); }); }); }
+
+    /* Tablas de una mitad: antes = guarda previa, op = opciones de cada dígito, despues = guarda siguiente. */
+    function mitad(op, antes, despues, sigma) {
+      var c = op.map(function(p) { return aporte(p, 0, 7, sigma); });
+      var a = op.map(function(p) { return aporte(p, 7, 7, sigma); });
+      var d = op.map(function(p) { return aporte(p, -7, 7, sigma); });
+      var ga = aporte(antes, antes.length, 7, sigma), gd = aporte(despues, -7, 7, sigma);
+      a.push(ga); d.push(gd);
+      return { c: c, a: a, d: d, cc: c.map(function(x) { return pp(x, x); }), aa: a.map(function(x) { return pp(x, x); }), dd: d.map(function(x) { return pp(x, x); }),
+        ac: tabla(a, c), cd: tabla(c, d), ad: tabla(a, d), n: op.length };
+    }
+    function modelo(sigma) {
+      var k = sigma.toFixed(2);
+      return modelos[k] || (modelos[k] = { izq: mitad(IZQ, [1, 0, 1], [0, 1, 0, 1, 0], sigma), der: mitad(R, [0, 1, 0, 1, 0], [1, 0, 1], sigma) });
+    }
+
+    /* Mejor secuencia de 6 dígitos por cada resto del dígito verificador. */
+    function buscar(M, y, ini, permitidas, pesos) {
+      var n = M.n, k, a, b, c, m, q;
+      var sel = permitidas, ant = null, hist = [];
+      for (k = 0; k < 6; k++) {
+        var s = y.subarray((ini + 7 * k) * S, (ini + 7 * k + 7) * S);
+        var sa = M.a.map(function(x) { return pp(s, x); }), sc = M.c.map(function(x) { return pp(s, x); }), sd = M.d.map(function(x) { return pp(s, x); });
+        var antes = k ? sel(k - 1) : [n], act = sel(k), sig = k < 5 ? sel(k + 1) : [n];
+        // estado: (actual, siguiente, resto)
+        var cos = new Float64Array(n * (n + 1) * 10).fill(Infinity), de = new Int16Array(n * (n + 1) * 10);
+        for (var ib = 0; ib < act.length; ib++) { b = act[ib]; var peso = pesos[k] * (b % 10) % 10;
+          for (var ia = 0; ia < antes.length; ia++) { a = antes[ia];
+            var f = M.cc[b] + M.aa[a] - 2 * sa[a] - 2 * sc[b] + 2 * M.ac[a][b];
+            for (var ic = 0; ic < sig.length; ic++) { c = sig[ic];
+              var g = f + M.dd[c] - 2 * sd[c] + 2 * M.cd[b][c] + 2 * M.ad[a][c];
+              if (!k) { q = (b * (n + 1) + c) * 10 + peso; if (g < cos[q]) { cos[q] = g; de[q] = a; } }
+              else for (m = 0; m < 10; m++) {
+                var p = ant[(a * (n + 1) + b) * 10 + m] + g; q = (b * (n + 1) + c) * 10 + (m + peso) % 10;
+                if (p < cos[q]) { cos[q] = p; de[q] = a; }
+              } } } }
+        hist.push(de); ant = cos;
+      }
+      var res = [];
+      for (m = 0; m < 10; m++) {
+        var mejor = Infinity, bb = -1;
+        sel(5).forEach(function(b) { var v = ant[(b * (n + 1) + n) * 10 + m]; if (v < mejor) { mejor = v; bb = b; } });
+        if (bb < 0) { res.push(null); continue; }
+        var dig = [], sg = n, r = m; b = bb;
+        for (k = 5; k >= 0; k--) { dig.unshift(b); var pa = hist[k][(b * (n + 1) + sg) * 10 + r]; r = (r + 10 - pesos[k] * (b % 10) % 10) % 10; sg = b; b = pa; }
+        res.push({ costo: mejor, d: dig });
+      }
+      return res;
+    }
+
+    function decodificar(y, sigma) {
+      var M = modelo(sigma), der = buscar(M.der, y, 50, function() { return DIEZ; }, [3, 1, 3, 1, 3, 1]);
+      var mejor = null, segundo = Infinity;
+      // dígito 1 (fuera de las barras) pesa 1; d2..d7 pesan 3,1,3,1,3,1; d8..d13 pesan 3,1,3,1,3,1
+      for (var f = 0; f < 10; f++) {
+        var par = PARIDAD[f], izq = buscar(M.izq, y, 3, function(k) { return par[k] === 'L' ? DIEZ : VEINTE; }, [3, 1, 3, 1, 3, 1]);
+        for (var m = 0; m < 10; m++) {
+          var o = der[(20 - m - f) % 10], c = izq[m].costo + o.costo;
+          if (!mejor || c < mejor.costo) { if (mejor) segundo = Math.min(segundo, mejor.costo); mejor = { costo: c, f: f, i: izq[m].d, r: o.d }; }
+          else segundo = Math.min(segundo, c);
+        }
+      }
+      mejor.margen = segundo - mejor.costo;
+      mejor.codigo = f1(mejor);
+      return mejor;
+    }
+    function f1(x) { return x.f + x.i.map(function(d) { return d % 10; }).join('') + x.r.join(''); }
+    var DIEZ = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], VEINTE = DIEZ.map(function(x) { return x + 10; });
+
+    function patron(x) {
+      var p = [1, 0, 1];
+      x.i.forEach(function(d) { p = p.concat(IZQ[d]); }); p = p.concat([0, 1, 0, 1, 0]);
+      x.r.forEach(function(d) { p = p.concat(R[d]); }); return p.concat([1, 0, 1]);
+    }
+
+    /* Perfil en coordenadas de módulo. g = [inicio, fin, curva, curva3] */
+    function muestrear(perfil, g, extra) {
+      var n = (95 + 2 * extra) * S, r = new Float64Array(n);
+      for (var i = 0; i < n; i++) {
+        var v = ((i + 0.5) / S - extra) / 95, w = v < 0 || v > 1 ? 0 : 4 * v * (1 - v);
+        var x = g[0] + (g[1] - g[0]) * (v + (g[2] * w + g[3] * w * (2 * v - 1)) / 95), j = Math.floor(x);
+        if (j < 0 || j + 1 >= perfil.length) { r[i] = perfil[j < 0 ? 0 : perfil.length - 1]; continue; }
+        r[i] = perfil[j] + (perfil[j + 1] - perfil[j]) * (x - j);
+      }
+      return r;
+    }
+
+    /* Ajusta luz (a0 + a1 v) y contraste (b0 + b1 v) por mínimos cuadrados. Devuelve error relativo. */
+    function luz(y, e) {
+      var N = y.length, A = [], i, j, k;
+      for (i = 0; i < 4; i++) A.push([0, 0, 0, 0, 0]);
+      var my = 0, vy = 0;
+      for (k = 0; k < N; k++) { var v = k / N - 0.5, f = [1, v, e[k], e[k] * v]; my += y[k];
+        for (i = 0; i < 4; i++) { for (j = 0; j < 4; j++) A[i][j] += f[i] * f[j]; A[i][4] += f[i] * y[k]; } }
+      my /= N;
+      for (i = 0; i < 4; i++) { A[i][i] += 1e-6; for (j = i + 1; j < 4; j++) { var q = A[j][i] / A[i][i]; for (k = i; k < 5; k++) A[j][k] -= q * A[i][k]; } }
+      var c = [0, 0, 0, 0];
+      for (i = 3; i >= 0; i--) { c[i] = A[i][4]; for (j = i + 1; j < 4; j++) c[i] -= A[i][j] * c[j]; c[i] /= A[i][i]; }
+      var err = 0;
+      for (k = 0; k < N; k++) { var u = k / N - 0.5, d = y[k] - c[0] - c[1] * u - (c[2] + c[3] * u) * e[k]; err += d * d; vy += (y[k] - my) * (y[k] - my); }
+      return { c: c, err: err / vy };
+    }
+    function esperado(p, sigma) { return aporte(p, -EX, 95 + 2 * EX, sigma); }
+    var EX = 3;
+
+    function normalizar(y, c, N) {
+      var r = new Float64Array(95 * S);
+      for (var i = 0; i < r.length; i++) { var u = (i + EX * S) / N - 0.5; r[i] = (y[i + EX * S] - c[0] - c[1] * u) / (c[2] + c[3] * u); }
+      return r;
+    }
+
+    function resolver(perfil, x0, x1) {
+      var mejor = null, m = (x1 - x0) / 95, N = (95 + 2 * EX) * S;
+      [0, -2.5, 2.5, -1.2, 1.2, -4, 4].forEach(function(curva) {
+        [0.65, 1].forEach(function(sig0) {
+          if (mejor && seguro(mejor)) return;
+          var g = [x0, x1, curva, 0], sigma = sig0, y = muestrear(perfil, g, EX), orden = Array.from(y).sort(function(a, b) { return a - b; });
+          var bl = orden[Math.floor(N * 0.93)], ne = orden[Math.floor(N * 0.03)], c = [bl, 0, ne - bl, 0], sol = null, previo = '';
+          for (var it = 0; it < 6; it++) {
+            var z = decodificar(normalizar(y, c, N), sigma), p = patron(z);
+            var aj = afinar(perfil, g, sigma, p, m); g = aj.g; sigma = aj.sigma; y = muestrear(perfil, g, EX); c = aj.c;
+            sol = { codigo: z.codigo, ajuste: 1 - aj.err, margen: z.margen, sigma: sigma, curva: g[2] };
+            if (z.codigo === previo) break; previo = z.codigo;
+            if (it === 1 && mejor && aj.err > 4 * (1 - mejor.ajuste)) break;
+          }
+          if (!mejor || sol.ajuste > mejor.ajuste) mejor = sol;
+        });
+      });
+      return mejor;
+    }
+
+    /* Con el código correcto la segunda opción queda lejos; sin código, casi empatan. */
+    function seguro(r) { return r.margen >= 0.7 && r.ajuste >= 0.8 && r.sigma < 1.3; }
+
+    function afinar(perfil, g, sigma, p, m) {
+      var pasos = [m * 0.5, m * 0.5, 0.6, 0.4, 0.12], v = g.concat([sigma]), e = esperado(p, sigma);
+      var act = luz(muestrear(perfil, v, EX), e);
+      for (var r = 0; r < 14; r++) {
+        var mov = false;
+        for (var i = 0; i < 5; i++) for (var s = -1; s <= 1; s += 2) {
+          var w = v.slice(); w[i] += s * pasos[i];
+          if (w[4] < 0.3 || w[4] > 1.6 || Math.abs(w[2]) > 7 || Math.abs(w[3]) > 3) continue;
+          var e2 = i === 4 ? esperado(p, w[4]) : e, n = luz(muestrear(perfil, w, EX), e2);
+          if (n.err < act.err && n.c[2] < 0) { act = n; v = w; e = e2; mov = true; }
+        }
+        if (!mov) pasos = pasos.map(function(x) { return x / 2; });
+      }
+      return { g: v.slice(0, 4), sigma: v[4], c: act.c, err: act.err };
+    }
+
+    /* Promedia varias filas siguiendo la inclinación de las barras. */
+    function banda(gris, W, H, cy, tan, medio) {
+      var r = new Float64Array(W), cos = 1 / Math.sqrt(1 + tan * tan), sen = tan * cos;
+      for (var x = 0; x < W; x++) { var s = 0, n = 0;
+        for (var t = -medio; t <= medio; t++) {
+          var fx = x - t * sen, yy = Math.round(cy + (x - W / 2) * tan + t * cos), xx = Math.floor(fx);
+          if (yy < 0 || yy >= H || xx < 0 || xx + 1 >= W) continue;
+          var q = yy * W + xx; s += gris[q] + (gris[q + 1] - gris[q]) * (fx - xx); n++;
+        }
+        r[x] = n ? s / n : 0; }
+      return r;
+    }
+
+    /* Tramos con muchas alternancias claro/oscuro rodeados de papel. */
+    function tramos(p, W) {
+      var i, ven = Math.round(W * 0.05), blanco = new Float64Array(W), res = [];
+      for (i = 0; i < W; i++) { var mx = 0; for (var j = Math.max(0, i - ven); j < Math.min(W, i + ven); j += 2) if (p[j] > mx) mx = p[j]; blanco[i] = mx; }
+      var osc = function(i) { return p[i] < blanco[i] * 0.86; };
+      var ini = -1, fin = -1, cambios = 0;
+      function cerrar() { if (ini >= 0 && fin - ini > W * 0.12 && cambios >= 9) res.push([ini, fin, cambios]); ini = -1; cambios = 0; }
+      var ant = false;
+      for (i = 0; i < W; i++) { var o = osc(i);
+        if (o) { if (ini < 0) ini = i; if (!ant) cambios++; fin = i; }
+        else if (ini >= 0 && i - fin > Math.max(W * 0.012, (fin - ini) * 0.066) && i - fin > 0.02 * W) cerrar();
+        ant = o; }
+      cerrar();
+      return res;
+    }
+
+    function leer(gris, W, H) {
+      var cand = [], medio = Math.max(3, Math.round(H * 0.025));
+      for (var a = -4; a <= 4; a++) for (var f = 2; f <= 8; f++) {
+        var tan = Math.tan(a * 3 * Math.PI / 180), cy = H * f / 10, p = banda(gris, W, H, cy, tan, medio);
+        tramos(p, W).forEach(function(t) { var e = 0; for (var x = t[0] + 1; x < t[1]; x++) e += Math.abs(p[x] - p[x - 1]);
+          cand.push({ e: e, p: p, t: t, a: a * 3, f: f }); });
+      }
+      cand.sort(function(a, b) { return b.e - a.e; });
+      var mejor = null;
+      cand.slice(0, 2).forEach(function(c) {
+        if (mejor && seguro(mejor)) return;
+        var r = resolver(c.p, c.t[0], c.t[1] + 1), inv = Float64Array.from(c.p).reverse();
+        r.info = [c.a, c.f, c.t]; if (!mejor || seguro(r) || r.ajuste > mejor.ajuste) mejor = r;
+        if (!seguro(r)) { r = resolver(inv, W - 1 - c.t[1], W - c.t[0]); r.info = [c.a, c.f, 'inv']; if (seguro(r) || r.ajuste > mejor.ajuste) mejor = r; }
+      });
+      return mejor;
+    }
+
+    onmessage = function(e) {
+      var r = leer(new Uint8Array(e.data.gris), e.data.ancho, e.data.alto);
+      postMessage(r && seguro(r) ? r.codigo : '');
+    };
+  }
+
+  var borroso = null;
+  var borrosoOcupado = false;
+
+  function prepararBorroso() {
+    if (borroso || !window.Worker) return;
+    try {
+      borroso = new Worker(URL.createObjectURL(new Blob(['(' + motorBorroso + ')()'], { type: 'text/javascript' })));
+      borroso.onmessage = function(e) { borrosoOcupado = false; if (e.data) alLeer(e.data); };
+      // Si falla se queda "ocupado": la lectura normal sigue funcionando.
+      borroso.onerror = function(e) { console.error(e.message); };
+    } catch (e) { console.error(e); borroso = null; }
+  }
+
+  function leerBorroso(imagen) {
+    if (!borroso || borrosoOcupado) return;
+    borrosoOcupado = true;
+    var p = imagen.data, gris = new Uint8Array(imagen.width * imagen.height);
+    for (var i = 0; i < gris.length; i++) gris[i] = (p[i * 4] * 77 + p[i * 4 + 1] * 150 + p[i * 4 + 2] * 29) >> 8;
+    borroso.postMessage({ gris: gris.buffer, ancho: imagen.width, alto: imagen.height }, [gris.buffer]);
   }
 
   /* ===== Lectura ===== */
@@ -195,6 +460,7 @@
       lienzo.height = video.videoHeight;
       pincel.drawImage(video, 0, 0);
       var imagen = pincel.getImageData(0, 0, lienzo.width, lienzo.height);
+      leerBorroso(imagen);
       // Se alterna la imagen original con dos grados de enfoque.
       var radio = [0, 3, 0, 6][cuadro++ % 4];
       lectura = ZXingWASM.readBarcodes(radio ? enfocar(imagen, radio) : imagen, {
