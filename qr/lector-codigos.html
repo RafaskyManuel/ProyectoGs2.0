@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Lector de códigos</title>
+  <!--
+    Lector de códigos de barras y QR en ventana aparte.
+    Ubicación: ProyectoGs2.0/qr/lector-codigos.html
+
+    Un módulo de Apps Script lo abre con window.open. Al leer un código se lo
+    devuelve con postMessage({ type: 'PGS_CODIGO', codigo: '...' }) y se cierra.
+    No recibe ni envía sesiones, contraseñas ni otros datos.
+    Es independiente de scanner.html, el lector QR de AVEXPRESS.
+  -->
+  <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #0f172a; color: #fff; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { max-width: 640px; margin: 0 auto; padding: 14px; }
+    h1 { margin: 0; font-size: 1.1rem; }
+    p { margin: 4px 0 12px; color: #cbd5e1; font-size: .9rem; }
+    #visor { min-height: 220px; border-radius: 12px; overflow: hidden; background: #000; }
+    #estado { margin: 12px 0; padding: 10px 12px; border-radius: 10px; background: #1e293b; overflow-wrap: anywhere; }
+    #estado.ok { background: #166534; }
+    #estado.error { background: #991b1b; }
+    .botones { display: flex; gap: 8px; }
+    button { flex: 1; border: 0; border-radius: 10px; padding: 13px; font: inherit; font-weight: 700; cursor: pointer; background: #e5e7eb; color: #0f172a; }
+    #btnReintentar { background: #f9df03; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Lector de códigos</h1>
+  <p>Acerque el código de barras o QR hasta que llene el recuadro.</p>
+  <div id="visor"></div>
+  <div id="estado" role="status">Preparando cámara...</div>
+  <div class="botones">
+    <button type="button" id="btnReintentar" hidden>Reintentar</button>
+    <button type="button" id="btnCerrar">Cerrar</button>
+  </div>
+</main>
+
+<script>
+(function() {
+  'use strict';
+
+  var ERRORES = {
+    NotAllowedError: 'No hay permiso para usar la cámara. Permítala en el candado de la barra de direcciones y presione Reintentar.',
+    NotFoundError: 'No se encontró ninguna cámara en este equipo.',
+    NotReadableError: 'Otra aplicación o pestaña está usando la cámara. Ciérrela y presione Reintentar.'
+  };
+
+  var lector = null;
+  var anterior = '';
+  var enviado = false;
+
+  function el(id) { return document.getElementById(id); }
+
+  function estado(texto, clase) {
+    el('estado').textContent = texto;
+    el('estado').className = clase || '';
+  }
+
+  function iniciar() {
+    el('btnReintentar').hidden = true;
+    estado('Preparando cámara...');
+
+    if (!window.Html5Qrcode) { fallo('No se pudo cargar el lector. Revise su internet y presione Reintentar.'); return; }
+
+    if (!lector) {
+      var F = Html5QrcodeSupportedFormats;
+      lector = new Html5Qrcode('visor', {
+        formatsToSupport: [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128, F.CODE_39, F.ITF, F.CODABAR, F.QR_CODE],
+        experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+        verbose: false
+      });
+    }
+
+    lector.start({ facingMode: 'environment' }, {
+      fps: 10,
+      // Recuadro ancho: las barras delgadas necesitan la mayor resolución posible.
+      qrbox: function(ancho, alto) { return { width: Math.floor(ancho * 0.94), height: Math.floor(alto * 0.6) }; },
+      videoConstraints: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }
+    }, alLeer).then(function() {
+      if (!enviado) estado('Cámara lista.');
+    }, function(e) {
+      console.error(e);
+      var nombre = Object.keys(ERRORES).filter(function(n) { return e && (e.name === n || String(e).indexOf(n) > -1); })[0];
+      fallo(ERRORES[nombre] || 'No se pudo abrir la cámara. Presione Reintentar.');
+    });
+  }
+
+  function fallo(texto) {
+    estado(texto, 'error');
+    el('btnReintentar').hidden = false;
+  }
+
+  function alLeer(texto) {
+    var codigo = String(texto || '').trim();
+    if (!codigo || enviado) return;
+
+    // Dos lecturas seguidas iguales: evita aceptar un código mal leído.
+    if (codigo !== anterior) { anterior = codigo; return; }
+    enviado = true;
+
+    if (!window.opener || window.opener.closed) {
+      estado('Se leyó ' + codigo + ', pero el módulo que abrió el lector ya no está abierto.', 'error');
+      return;
+    }
+
+    window.opener.postMessage({ type: 'PGS_CODIGO', codigo: codigo }, '*');
+    estado('Código leído: ' + codigo, 'ok');
+    pitido();
+    setTimeout(function() { window.close(); }, 500);
+  }
+
+  function pitido() {
+    try {
+      if (navigator.vibrate) navigator.vibrate(80);
+      var audio = new (window.AudioContext || window.webkitAudioContext)();
+      var tono = audio.createOscillator();
+      var volumen = audio.createGain();
+      tono.frequency.value = 880;
+      volumen.gain.value = 0.08;
+      tono.connect(volumen);
+      volumen.connect(audio.destination);
+      tono.start();
+      tono.stop(audio.currentTime + 0.12);
+    } catch (e) {}
+  }
+
+  el('btnCerrar').addEventListener('click', function() { window.close(); });
+  el('btnReintentar').addEventListener('click', function() {
+    if (window.Html5Qrcode) iniciar(); else location.reload();
+  });
+  iniciar();
+})();
+</script>
+</body>
+</html>
