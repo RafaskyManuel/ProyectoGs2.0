@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Foto del producto</title>
+  <!--
+    Toma una foto con la cámara de la computadora en una ventana aparte.
+    Ubicación: ProyectoGs2.0/qr/foto-producto.html
+
+    Un módulo de Apps Script la abre con window.open. Al presionar "Usar esta
+    foto" se la devuelve con postMessage({ type: 'PGS_FOTO', foto: Blob }) y se
+    cierra. No guarda la foto ni la envía a ningún otro lugar.
+    Es independiente de scanner.html y de lector-codigos.html.
+  -->
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #0f172a; color: #fff; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    main { max-width: 720px; margin: 0 auto; padding: 14px; }
+    h1 { margin: 0; font-size: 1.1rem; }
+    p { margin: 4px 0 12px; color: #cbd5e1; font-size: .9rem; }
+    #visor { min-height: 220px; border-radius: 12px; overflow: hidden; background: #000; }
+    #visor video, #visor canvas { display: block; width: 100%; max-height: 62vh; object-fit: contain; }
+    #estado { margin: 12px 0; padding: 10px 12px; border-radius: 10px; background: #1e293b; overflow-wrap: anywhere; }
+    #estado.ok { background: #166534; }
+    #estado.error { background: #991b1b; }
+    .botones { display: flex; flex-wrap: wrap; gap: 8px; }
+    button { flex: 1 1 auto; border: 0; border-radius: 10px; padding: 13px; font: inherit; font-weight: 700; cursor: pointer; background: #e5e7eb; color: #0f172a; }
+    button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+    button:disabled { opacity: .5; cursor: default; }
+    #btnTomar, #btnUsar, #btnReintentar { background: #f9df03; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Foto del producto</h1>
+  <p>Ponga el producto con buena luz y sepárelo un poco de la cámara para que no salga borroso.</p>
+  <div id="visor"><video id="video" playsinline muted></video><canvas id="foto" hidden></canvas></div>
+  <div id="estado" role="status">Preparando cámara...</div>
+  <div class="botones">
+    <button type="button" id="btnTomar" disabled>Tomar foto</button>
+    <button type="button" id="btnUsar" hidden>Usar esta foto</button>
+    <button type="button" id="btnRepetir" hidden>Repetir</button>
+    <button type="button" id="btnReintentar" hidden>Reintentar</button>
+    <button type="button" id="btnCambiar" hidden>Cambiar cámara</button>
+    <button type="button" id="btnCerrar">Cerrar</button>
+  </div>
+</main>
+
+<script>
+(function() {
+  'use strict';
+
+  var LADO_MAXIMO = 1600;
+  var ERRORES = {
+    NotAllowedError: 'No hay permiso para usar la cámara. Permítala en el candado de la barra de direcciones y presione Reintentar.',
+    NotFoundError: 'No se encontró ninguna cámara en este equipo.',
+    NotReadableError: 'Otra aplicación o pestaña está usando la cámara. Ciérrela y presione Reintentar.'
+  };
+
+  var video = el('video');
+  var foto = el('foto');
+  var flujo = null;
+  var turno = 0;        // cambia al reiniciar la cámara y descarta el intento anterior
+  var variasCamaras = false;
+
+  function el(id) { return document.getElementById(id); }
+
+  function estado(texto, clase) {
+    el('estado').textContent = texto;
+    el('estado').className = clase || '';
+  }
+
+  /** modo: 'espera' (abriendo), 'camara' (en vivo), 'foto' (ya tomada) o 'fallo'. */
+  function mostrar(modo) {
+    video.hidden = modo === 'foto';
+    foto.hidden = modo !== 'foto';
+    el('btnTomar').hidden = modo === 'foto' || modo === 'fallo';
+    el('btnTomar').disabled = modo !== 'camara';
+    el('btnUsar').hidden = modo !== 'foto';
+    el('btnUsar').disabled = false;
+    el('btnRepetir').hidden = modo !== 'foto';
+    el('btnReintentar').hidden = modo !== 'fallo';
+    el('btnCambiar').hidden = modo !== 'camara' || !variasCamaras;
+    // Así basta con presionar Enter o la barra espaciadora.
+    if (modo === 'camara') el('btnTomar').focus();
+    if (modo === 'foto') el('btnUsar').focus();
+  }
+
+  function apagar() {
+    turno++;
+    if (flujo) flujo.getTracks().forEach(function(t) { t.stop(); });
+    flujo = null;
+  }
+
+  function fallo(texto) {
+    apagar();
+    mostrar('fallo');
+    estado(texto, 'error');
+  }
+
+  function iniciar(idCamara) {
+    apagar();
+    var miTurno = turno;
+    mostrar('espera');
+    estado('Preparando cámara...');
+
+    if (!navigator.mediaDevices) { fallo('Este navegador no permite usar la cámara.'); return; }
+
+    var opciones = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+    if (idCamara) opciones.deviceId = { exact: idCamara };
+    else opciones.facingMode = { ideal: 'environment' };
+
+    navigator.mediaDevices.getUserMedia({ audio: false, video: opciones }).then(function(f) {
+      if (miTurno !== turno) { f.getTracks().forEach(function(t) { t.stop(); }); return; }
+      flujo = f;
+      video.srcObject = f;
+      f.getVideoTracks()[0].addEventListener('ended', function() {
+        if (miTurno === turno && foto.hidden) fallo('La cámara se desconectó. Revísela y presione Reintentar.');
+      });
+      return video.play().then(contarCamaras).then(function() {
+        if (miTurno !== turno) return;
+        mostrar('camara');
+        estado('Cámara lista. Acomode el producto y presione Tomar foto.');
+      });
+    }).catch(function(e) {
+      if (miTurno !== turno) return;
+      console.error(e);
+      fallo(ERRORES[e && e.name] || 'No se pudo abrir la cámara. Presione Reintentar.');
+    });
+  }
+
+  function camaras() {
+    return navigator.mediaDevices.enumerateDevices().then(function(d) {
+      return d.filter(function(x) { return x.kind === 'videoinput'; }).map(function(x) { return x.deviceId; });
+    });
+  }
+
+  function contarCamaras() {
+    return camaras().then(function(ids) { variasCamaras = ids.length > 1; }, function() { variasCamaras = false; });
+  }
+
+  function tomar() {
+    if (!video.videoWidth) return;
+    var escala = Math.min(1, LADO_MAXIMO / Math.max(video.videoWidth, video.videoHeight));
+    foto.width = Math.round(video.videoWidth * escala);
+    foto.height = Math.round(video.videoHeight * escala);
+    foto.getContext('2d').drawImage(video, 0, 0, foto.width, foto.height);
+    mostrar('foto');
+    estado('¿Se ve bien? Presione Usar esta foto, o Repetir para tomar otra.');
+  }
+
+  function repetir() {
+    // Si la cámara se desconectó mientras se veía la foto, se abre de nuevo.
+    if (!flujo || flujo.getVideoTracks()[0].readyState !== 'live') { iniciar(); return; }
+    mostrar('camara');
+    estado('Cámara lista. Acomode el producto y presione Tomar foto.');
+  }
+
+  function usar() {
+    el('btnUsar').disabled = true;
+    foto.toBlob(function(blob) {
+      if (!blob) { mostrar('foto'); estado('No se pudo preparar la foto. Presione Repetir.', 'error'); return; }
+      if (!window.opener || window.opener.closed) {
+        estado('El formulario del producto ya no está abierto. Cierre esta ventana y ábrala de nuevo desde Productos.', 'error');
+        return;
+      }
+      window.opener.postMessage({ type: 'PGS_FOTO', foto: blob }, '*');
+      estado('Foto enviada al producto.', 'ok');
+      apagar();
+      setTimeout(function() { window.close(); }, 400);
+    }, 'image/jpeg', 0.9);
+  }
+
+  el('btnTomar').addEventListener('click', tomar);
+  el('btnUsar').addEventListener('click', usar);
+  el('btnRepetir').addEventListener('click', repetir);
+  el('btnReintentar').addEventListener('click', function() { iniciar(); });
+  el('btnCerrar').addEventListener('click', function() { window.close(); });
+  el('btnCambiar').addEventListener('click', function() {
+    var actual = flujo ? flujo.getVideoTracks()[0].getSettings().deviceId : '';
+    camaras().then(function(ids) { iniciar(ids[(ids.indexOf(actual) + 1) % ids.length]); });
+  });
+  iniciar();
+})();
+</script>
+</body>
+</html>
